@@ -1,5 +1,7 @@
 # 작업 인수인계
 
+**후속 Codex는 먼저 [프로젝트 대화록](CONVERSATION.md)을 읽고, [Codex 인수인계서](CODEX_HANDOFF.md)의 현재 운영 커밋과 검증 결과를 확인한다.**
+
 전용 브랜치는 `ai-marketing-studio`, 앱 경로는 `apps/marketing-studio`다. 작업 시작 시점에 원격에서 확인된 통합 브랜치 `claude/plan-service-project-Ea4Bn`의 커밋 `5d7682beb131a055dea87e8a0925dcf670d58821`을 기준으로 삼았다. 해당 통합 브랜치에는 이 앱 경로가 없었다.
 
 ## 실행과 확인
@@ -15,7 +17,7 @@
 
 이 PC에서 개발 미리보기가 실행 중이면 [AI Agent Control Center](http://127.0.0.1:8877/#agent-control)를 관리자 계정으로 연다. 에이전트를 선택해 연결 상태와 설정 버전을 확인하고, 테스트 상품으로 실행한 뒤 실행 기록의 입력·출력과 측정값을 확인한다. 동일 입력으로 설정을 바꾸어 다시 성공하면 ‘버전 비교’에서 공통 표본을 볼 수 있다. 기존 제작 작업은 ‘기존 작업 기록’에서 확인한다.
 
-제어 센터는 운영 배포 전이다. 로컬에서는 격리 PostgreSQL과 실제 브라우저로 권한·실행·설정 변경을 검증했고 Gemini는 모의 응답을 사용했다. 운영 담당자는 배포 승인 후 전용 DB 백업·복원을 점검하고, 필요한 경우 예약 실행과 모델 연결을 설정한다. 실제 유료 호출은 별도 승인 후 확인한다. [제어 센터 배포 준비](DEPLOYMENT.md#ai-agent-control-center-배포-준비)
+운영에서는 기존 스튜디오 관리자 계정으로 [제어 센터](https://yk-marketing-studio.vercel.app/#agent-control)에 로그인한다. 설정 버전, 실행 및 비용 기록은 전용 Neon PostgreSQL에 저장한다. 운영 담당자는 전용 DB의 백업·복원을 점검한다. 로컬 권한·실행·설정 변경은 격리 PostgreSQL과 브라우저로 검증했고 Gemini는 모의 응답으로 확인했다. 실제 유료 호출은 별도 승인 후 확인한다. [운영 구성 및 예약 실행](DEPLOYMENT.md#ai-agent-control-center-운영-구성)
 
 로컬 검증에는 임시 DB, 합성 자료와 실제 Chromium을 사용한다. 재실행 명령, 통과 항목, 모의 응답을 사용한 공급자와 실환경에서 확인해야 하는 항목은 [검증 결과](TEST_REPORT.md)에 기록한다.
 

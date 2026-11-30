@@ -1,12 +1,12 @@
 # 실행 및 배포 준비
 
-## AI Agent Control Center 배포 준비
+## AI Agent Control Center 운영 구성
 
-이 변경은 로컬 개발 환경에서 검증했다. 운영에 반영하려면 배포 승인과 운영용 DB 준비가 필요하다.
+기존 `yk-marketing-studio` 프로젝트가 제어 센터를 제공한다. 스튜디오 관리자 계정으로 로그인해 연다. [운영 제어 센터](https://yk-marketing-studio.vercel.app/#agent-control)
 
-1. 제어 센터 전용 PostgreSQL DB와 서비스 계정을 만들고 서버 비밀 설정에 `STUDIO_AGENT_DATABASE_URL`을 등록한다. 서비스 계정에는 해당 DB 접속, `studio_agent_control` 스키마 생성, 그 안의 테이블·인덱스 생성 및 읽기·쓰기 권한이 필요하다. 첫 연결에서 스키마와 기본 역할 설정을 초기화한다. 서버에는 앱의 `requirements.txt`를 설치한다.
+1. Vercel Marketplace의 기존 Neon 통합에 제어 센터 전용 PostgreSQL을 연결했다. 플랜은 Free, 리전은 싱가포르(`sin1`)이며 연결 범위는 Production이다. Sandbox의 Python 워커는 `STUDIO_AGENT_DATABASE_URL_UNPOOLED` 직접 연결을 우선 사용한다. 첫 연결에서 `studio_agent_control` 스키마와 기본 역할 설정을 초기화하므로 서비스 계정에 해당 DB 접속 및 스키마·테이블·인덱스 생성, 읽기·쓰기 권한이 필요하다.
 2. 스튜디오 백업은 기존 SQLite 및 제작 파일을 보관한다. 제어 센터의 설정 버전·실행·비용 기록·예약은 PostgreSQL 백업 대상이다. 정기 백업에 전용 DB의 `pg_dump -Fc`를 추가하고, 별도 빈 DB에 `pg_restore`한 뒤 설정 버전·실행 건수와 비용 기록을 대조한다. 실제 복원 때는 워커를 중지한 후 두 저장소가 같은 상품 ID를 가리키는지 확인한다.
-3. 상시 Python 서버에서는 워커가 예약 시각을 확인한다. Vercel Sandbox를 주기적으로 깨우려면 5분 주기 Cron을 지원하는 플랜에서 빌드·런타임 모두 `STUDIO_AGENT_CRON_ENABLED=1`을 설정하고, 런타임에 전용 DB와 `CRON_SECRET`을 등록한 뒤 배포한다. 비밀값에는 영문·숫자·밑줄·하이픈 32~256자를 사용한다. `GET /api/agent-control-wake`는 Bearer 비밀을 검증하고 워커를 깨운다. 실제 실행 대상은 활성화된 에이전트의 주기(분)와 예약 입력으로 정한다. 주기 0은 수동 실행이다.
+3. `STUDIO_AGENT_CRON_ENABLED=1`이면 Vercel Cron이 5분마다 `GET /api/agent-control-wake`를 호출한다. 게이트웨이는 `CRON_SECRET`을 Bearer 토큰으로 검증한다. 확인할 작업이 있을 때는 풀링 연결인 `STUDIO_AGENT_DATABASE_URL`로 예약·대기 상태를 조회하고, 실행 시점이 된 작업이 있으면 Sandbox를 깨운다. 작업이 없는 상태를 확인하면 최대 30분간 캐시에 기록해 반복 조회를 건너뛴다. 실행이나 예약을 바꾸는 요청은 이 유휴 표시를 해제한다. 주기 0은 수동 실행이다.
 4. 모델을 사용할 때는 제어 센터에서 공급자와 설치된 모델 ID를 지정한다. 로컬 Ollama와 llama.cpp는 Python 서버에서 접근 가능한 루프백 서비스가 필요하다. 주소 설정은 각각 `YK_OLLAMA_URL`, `YK_LLAMA_CPP_URL`이다. 기본 로컬 규칙은 모델 연결 없이 동작한다.
 5. 유료 Gemini 실행은 별도로 승인받은 후 `STUDIO_AGENT_ALLOW_PAID=1`, `STUDIO_AGENT_GEMINI_KEY`, `STUDIO_AGENT_GEMINI_PRICING`을 서버에 등록한다. 요율 JSON은 모델 ID별로 `inputMicrosPerMillion`과 `outputMicrosPerMillion`을 지정한다. 단위는 토큰 100만 개당 마이크로달러이며 100만 마이크로달러는 1 USD다. 에이전트의 1회·일별(UTC) 비용 한도도 양수로 설정한다. 공식 REST 요청과 사용량 처리 경로는 모의 응답으로 확인했다. 실제 계정의 모델 접근 권한·응답·청구 금액은 승인된 소액 호출로 확인할 항목이다. [Gemini generateContent REST](https://ai.google.dev/api/generate-content)
 
