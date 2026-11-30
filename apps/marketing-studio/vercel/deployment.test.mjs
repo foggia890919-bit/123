@@ -83,6 +83,12 @@ test('cron wakes only the worker using a separate bearer credential', async () =
   assert.equal(wakes,1);
   assert.equal((await call(cronPath,secret,enabled,due,()=>{throw Error('cache offline');})).status,204);
   assert.equal(wakes,2);
+  const deployed = {...enabled,VERCEL_ENV:'production',VERCEL_URL:'deployment.example.org'};
+  const deploymentRequest = (path,token,settings) => handle(request(path,undefined,{authorization:'Bearer '+token},'https://deployment.example.org'),settings,backend,fetch,due,cache);
+  assert.equal((await deploymentRequest(cronPath,secret,deployed)).status,204);
+  assert.equal((await deploymentRequest(cronPath,'wrong',deployed)).status,401);
+  assert.equal((await deploymentRequest('/api/session',secret,deployed)).status,404);
+  assert.equal((await deploymentRequest(cronPath,secret,{...deployed,VERCEL_ENV:'preview'})).status,404);
 });
 test('anonymous and malformed requests do not start a sandbox', async () => {
   const unopened = () => { throw Error('unexpected wake'); };

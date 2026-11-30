@@ -103,7 +103,9 @@ async function backend(trace) {
   if (origin.protocol !== 'https:' || !origin.hostname.endsWith('.vercel.run') ||
       origin.origin !== session.domain(port)) throw new Error('Unexpected Sandbox origin.');
   const workerEnv = {};
-  if (process.env.STUDIO_AGENT_DATABASE_URL) workerEnv.STUDIO_AGENT_DATABASE_URL = process.env.STUDIO_AGENT_DATABASE_URL;
+  // The worker owns session advisory locks and sets search_path at startup.
+  const workerDsn = process.env.STUDIO_AGENT_DATABASE_URL_UNPOOLED || process.env.STUDIO_AGENT_DATABASE_URL;
+  if (workerDsn) workerEnv.STUDIO_AGENT_DATABASE_URL = workerDsn;
   if (workerEnv.STUDIO_AGENT_DATABASE_URL && process.env.STUDIO_AGENT_ALLOW_PAID === '1') {
     for (const key of ['STUDIO_AGENT_ALLOW_PAID','STUDIO_AGENT_GEMINI_KEY','STUDIO_AGENT_GEMINI_PRICING']) {
       if (process.env[key]) workerEnv[key] = process.env[key];

@@ -68,6 +68,15 @@ test('concurrent cold requests start one server and extend only the required tim
   await assert.rejects(getBackend({minRemainingMs: 1_800_001}), /duration/);
 });
 
+test('the worker prefers the direct connection for session locks', async () => {
+  process.env.STUDIO_AGENT_DATABASE_URL_UNPOOLED = 'postgresql://direct.invalid/fixture';
+  launched = false;
+  await getBackend();
+  const worker = invocations.findLast(call=>call.detached);
+  assert.equal(worker.env.STUDIO_AGENT_DATABASE_URL,process.env.STUDIO_AGENT_DATABASE_URL_UNPOOLED);
+  assert.equal(worker.env.STUDIO_AGENT_DATABASE_URL_UNPOOLED,undefined);
+});
+
 test('reject a named sandbox with an unexpected drive before invoking commands', async () => {
   mount = 'other-drive';
   const before = invocations.length;

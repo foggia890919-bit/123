@@ -130,9 +130,11 @@ export async function handle(request, env = process.env, backend = wake, forward
   const canonical = env.STUDIO_ORIGIN;
   const secret = env.STUDIO_PROXY_SECRET || '';
   if (!canonical || !/^[\w-]{32,256}$/.test(secret)) return json(503, {error:'서비스 설정을 확인하세요.'});
-  if (url.origin !== canonical) return json(404, {error:'허용되지 않은 주소입니다.'});
   const path = /^\/api\/gateway(?:\.js)?$/.test(url.pathname) && url.searchParams.getAll('studio_path').length === 1
     ? '/' + url.searchParams.get('studio_path') : url.pathname;
+  const deploymentCron = path === cronPath && env.VERCEL_ENV === 'production' && env.VERCEL_URL &&
+    url.origin === 'https://' + env.VERCEL_URL;
+  if (url.origin !== canonical && !deploymentCron) return json(404, {error:'허용되지 않은 주소입니다.'});
   if (/^\/api\/setup\/?$/.test(path)) return json(403, {error:'관리자 등록 링크가 필요합니다.'});
   if (path === cronPath) {
     if (request.method !== 'GET' || env.STUDIO_AGENT_CRON_ENABLED !== '1') return json(404,{error:'경로를 찾을 수 없습니다.'});
