@@ -1,5 +1,57 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { cronPath } from '../vercel.mjs';
+import pg from 'pg';
+import { getCache } from '@vercel/functions';
+
+const scheduleCache = () => getCache({namespace:'studio-agent-cron-icn1-v1'});
+async function markActive(cache) {
+  try {
+    const store = cache();
+    await Promise.allSettled([store.set('active',true,{ttl:600}), store.delete('idle')]);
+  } catch { /* Cache availability must not affect a committed action. */ }
+}
+async function shouldWake(dsn, checkDue, cache) {
+  let store;
+  let active = false;
+  try {
+    store = cache();
+    const [idle, recentlyChanged] = await Promise.all([store.get('idle'),store.get('active')]);
+    active = recentlyChanged === true;
+    if (idle === true && !active) return false;
+  } catch { store = undefined; }
+  const {due, occupied} = await checkDue(dsn);
+  if (store) {
+    try {
+      if (occupied || active) await store.delete('idle');
+      else await store.set('idle',true,{ttl:1800});
+    } catch { /* A miss falls back to another database probe. */ }
+  }
+  return due;
+}
+
+async function workDue(connectionString) {
+  const client = new pg.Client({connectionString, connectionTimeoutMillis:5000, query_timeout:6000, statement_timeout:5000});
+  // Idle socket errors have no pending query promise to receive them.
+  client.on('error', () => {});
+  try {
+    await client.connect();
+    const {rows} = await client.query(`
+      SELECT EXISTS (SELECT FROM studio_agent_control.schedule WHERE next_at <= now())
+        OR EXISTS (SELECT FROM studio_agent_control.run
+                   WHERE status = 'running' AND started_at < now() - interval '5 minutes')
+        OR EXISTS (SELECT FROM studio_agent_control.run r WHERE r.status = 'queued' AND (
+          EXISTS (SELECT FROM studio_agent_control.run p WHERE p.id = ANY(r.parents)
+                  AND p.status IN ('failed','blocked','cancelled'))
+          OR (r.ready_at <= now() AND NOT EXISTS (
+            SELECT FROM studio_agent_control.run p WHERE p.id = ANY(r.parents)
+            AND p.status NOT IN ('succeeded','cached'))))) AS due,
+        EXISTS (SELECT FROM studio_agent_control.schedule)
+        OR EXISTS (SELECT FROM studio_agent_control.run WHERE status IN ('queued','running')) AS occupied`);
+    return rows[0];
+  } finally {
+    await client.end();
+  }
+}
 
 const actions = new Set([
   'create-product', 'add-source', 'add-reference', 'review-knowledge', 'edit-message', 'edit-source',
@@ -73,7 +125,7 @@ async function wake(options) {
   return getBackend(options);
 }
 
-export async function handle(request, env = process.env, backend = wake, forward = fetch) {
+export async function handle(request, env = process.env, backend = wake, forward = fetch, checkDue = workDue, cache = scheduleCache) {
   const url = new URL(request.url);
   const canonical = env.STUDIO_ORIGIN;
   const secret = env.STUDIO_PROXY_SECRET || '';
@@ -87,6 +139,12 @@ export async function handle(request, env = process.env, backend = wake, forward
     if (!/^[\w-]{32,256}$/.test(env.CRON_SECRET || '') ||
         !same(request.headers.get('authorization') || '', 'Bearer ' + env.CRON_SECRET)) return json(401,{error:'인증이 필요합니다.'});
     if (!env.STUDIO_AGENT_DATABASE_URL) return json(503,{error:'전용 DB 설정이 필요합니다.'});
+    try {
+      if (!await shouldWake(env.STUDIO_AGENT_DATABASE_URL,checkDue,cache)) return new Response(null,{status:204,headers:privateHeaders});
+    } catch (error) {
+      if (error?.code === '42P01' || error?.code === '3F000') return json(503,{error:'관리자로 스튜디오에 로그인하여 전용 DB를 초기화하세요.'});
+      return json(503,{error:'예약 작업 DB를 확인할 수 없습니다.'});
+    }
     try {
       await backend({minRemainingMs:120000});
       return new Response(null,{status:204,headers:privateHeaders});
@@ -132,10 +190,13 @@ export async function handle(request, env = process.env, backend = wake, forward
     const service = await backend({minRemainingMs: 120000});
     stage = 'sandbox.forward';
     headers.set('x-studio-proxy-secret', service.secret);
+    const changesWork = /^\/api\/agent-control\/(save|run|retry)$/.test(path);
+    if (changesWork) await markActive(cache);
     const upstream = await forward(new URL(path, service.origin), {
       method, headers, body, redirect:'error', signal:request.signal,
     });
     const runway = jobRunway(path);
+    if (upstream.ok && changesWork) await markActive(cache);
     if (upstream.ok && runway) {
       // The job is already committed. Preserve its response even if extension
       // fails so a retry does not submit another copy of the same job.

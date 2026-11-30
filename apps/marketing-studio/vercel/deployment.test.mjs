@@ -55,12 +55,34 @@ test('cron wakes only the worker using a separate bearer credential', async () =
   const backend = async () => { wakes++; };
   const secret = 'z'.repeat(48);
   const enabled = {...env,STUDIO_AGENT_CRON_ENABLED:'1',CRON_SECRET:secret,STUDIO_AGENT_DATABASE_URL:'test'};
-  const call = (path, token, settings) => handle(request(path,undefined,{authorization:'Bearer '+token}),settings,backend);
+  let checks = 0;
+  const due = async () => { checks++; return {due:true,occupied:true}; };
+  const hints = new Map();
+  const cache = () => ({get:k=>hints.get(k),set:(k,v)=>hints.set(k,v),delete:k=>hints.delete(k)});
+  const call = (path, token, settings, check = due, store = cache) => handle(request(path,undefined,{authorization:'Bearer '+token}),settings,backend,fetch,check,store);
   assert.equal((await call(cronPath,secret,env)).status,404);
   assert.equal((await call(cronPath,'wrong',enabled)).status,401);
   assert.equal((await call('/api/agent-control',secret,enabled)).status,401);
+  assert.equal(checks,0);
+  assert.equal((await call(cronPath,secret,enabled,async () => ({due:false,occupied:false}))).status,204);
+  assert.equal(hints.get('idle'),true);
+  assert.equal((await call(cronPath,secret,enabled)).status,204);
+  assert.equal(checks,0);
+  hints.set('active',true);
+  assert.equal((await call(cronPath,secret,enabled,async () => ({due:false,occupied:true}))).status,204);
+  assert.equal(hints.has('idle'),false);
+  for (const code of ['42P01','ETIMEDOUT']) {
+    const response = await call(cronPath,secret,enabled,async () => { throw Object.assign(Error('private fixture'),{code}); });
+    assert.equal(response.status,503);
+    const body = await response.json();
+    assert.equal(body.error.includes('초기화'),code === '42P01');
+    assert.equal(body.error.includes('private fixture'),false);
+  }
+  assert.equal(wakes,0);
   assert.equal((await call('/api/gateway?studio_path=api%2Fagent-control-wake',secret,enabled)).status,204);
   assert.equal(wakes,1);
+  assert.equal((await call(cronPath,secret,enabled,due,()=>{throw Error('cache offline');})).status,204);
+  assert.equal(wakes,2);
 });
 test('anonymous and malformed requests do not start a sandbox', async () => {
   const unopened = () => { throw Error('unexpected wake'); };
