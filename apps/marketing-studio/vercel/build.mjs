@@ -8,7 +8,7 @@ export async function build(root, output) {
   if (!(await lstat(output)).isDirectory()) throw new Error('Expected a regular output directory.');
   if ((await readdir(output)).length) throw new Error('Studio output must be empty.');
   await mkdir(join(output, 'static'));
-  for (const name of ['index.html', 'studio.js', 'studio.css']) {
+  for (const name of ['index.html', 'studio.js', 'studio.css','control-center.js']) {
     const source = join(root, 'static', name);
     if (!(await lstat(source)).isFile()) throw new Error('Expected regular static asset.');
     await copyFile(source, join(output, name === 'index.html' ? name : 'static/' + name));

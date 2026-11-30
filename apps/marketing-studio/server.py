@@ -58,6 +58,16 @@ def public_job(job):
 class Studio:
     def __init__(self,directory,worker=True):
         self.store=Store(directory)
+        try:
+            from agent_control.runtime import ControlCenter
+            from agent_control.studio_context import load_context
+        except ModuleNotFoundError as exc:
+            if exc.name!="jsonschema":
+                raise
+            self.control=None
+        else:
+            self.control=ControlCenter(os.environ.get("STUDIO_AGENT_DATABASE_URL"),lambda cfg,inputs:load_context(self.store,cfg,inputs))
+        self.control_thread=None
         self.lock=threading.RLock()
         self.pending_uploads={}
         self.wake=threading.Event()
@@ -81,10 +91,27 @@ class Studio:
         if worker:
             self.thread=threading.Thread(target=self.work,daemon=True)
             self.thread.start()
+            if self.control and self.control.dsn:
+                self.control_thread=threading.Thread(target=self.control_work,name="studio-agent-control",daemon=True)
+                self.control_thread.start()
+
+    def control_work(self):
+        from agent_control.legacy import archive_pending
+        while not self.stopping.is_set():
+            try:
+                worked=self.control.tick()
+                archived=archive_pending(self.store,self.control.dsn)
+                delay=0.1 if worked or archived else 2
+            except Exception as exc:
+                logging.warning("Agent control worker unavailable (%s)",type(exc).__name__)
+                delay=10
+            self.stopping.wait(delay)
 
     def close(self):
         self.stopping.set()
         self.wake.set()
+        if self.control_thread:
+            self.control_thread.join()
         if self.thread:
             self.thread.join(10)
         with self.lock:
@@ -489,6 +516,12 @@ class Handler(BaseHTTPRequestHandler):
                        urlsplit(origin).hostname in {"localhost","127.0.0.1","::1"} and
                        not db.execute("SELECT 1 FROM staff LIMIT 1").fetchone())
             return self.reply(200,dict(user=user,csrfToken=csrf,needsSetup=needs))
+        if path=="/api/agent-control":
+            if self.user()["role"]!="admin":
+                raise PermissionError("관리자 권한이 필요합니다.")
+            if self.studio.control is None:
+                return self.reply(200,dict(available=False,reason="제어 센터 의존성 jsonschema를 설치하세요.",agents=[],runs=[],edges=[],comparisons=[]))
+            return self.reply(200,self.studio.control.snapshot())
         if path=="/api/state":
             user=self.user()
             user.pop("csrf")
@@ -560,6 +593,27 @@ class Handler(BaseHTTPRequestHandler):
         user=self.user()
         if not hmac.compare_digest(user.pop("csrf"),self.headers.get("X-CSRF-Token","")):
             raise PermissionError("보안 토큰을 확인하세요.")
+        if path.startswith("/api/agent-control/"):
+            if user["role"]!="admin":
+                raise PermissionError("관리자 권한이 필요합니다.")
+            action=path.removeprefix("/api/agent-control/")
+            if action not in {"save","run","cancel","retry","history"}:
+                return self.reply(404,{"error":"알 수 없는 제어 작업입니다."})
+            if self.studio.control is None:
+                return self.reply(503,{"error":"제어 센터 의존성 jsonschema를 설치하세요."})
+            p.pop("_requestId",None)
+            if action!="history" and "Idempotency-Key" in self.headers:
+                keys=self.headers.get_all("Idempotency-Key",[])
+                require(len(keys)==1 and re.fullmatch(r"[A-Za-z0-9_-]{1,128}",keys[0]),"요청 식별자를 확인하세요.")
+                p["_requestId"]=keys[0]
+            try:
+                result=self.studio.control.action(action,p,user["id"])
+            except (ValueError,PermissionError):
+                raise
+            except Exception as exc:
+                logging.warning("Agent control action unavailable (%s)",type(exc).__name__)
+                return self.reply(503,{"error":"제어 센터의 전용 PostgreSQL 연결과 실행 상태를 확인하세요."})
+            return self.reply(200,result)
         if path=="/api/logout":
             with store.db(True) as db:
                 db.execute("DELETE FROM sessions WHERE token=?",(hashlib.sha256(self.token().encode()).hexdigest(),))

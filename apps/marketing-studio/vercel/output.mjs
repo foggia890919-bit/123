@@ -2,7 +2,7 @@ import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from './build.mjs';
-import { config } from '../vercel.mjs';
+import { config, agentFiles } from '../vercel.mjs';
 import { build as compile } from 'esbuild';
 
 // Build Output API v3: static/ is public. Python, the bootstrap, the sandbox
@@ -18,7 +18,7 @@ export async function output(root, outputRoot) {
   for (const path of [
     'api/gateway.js', 'cloud/sandbox.mjs', 'cloud/bootstrap.sh', 'package.json', 'requirements.txt',
     'server.py','platform_store.py','adops.py','engine.py','media_provider.py','production.py','provider.py','security.py','taxonomy.py',
-    'static/index.html','static/studio.js','static/studio.css',
+    'vercel.mjs',...agentFiles,'static/index.html','static/studio.js','static/studio.css','static/control-center.js',
   ]) await copy(path);
   await copy('vercel/serve.cjs','serve.cjs');
   const {packages} = JSON.parse(await readFile(join(root,'package-lock.json'),'utf8'));
@@ -39,7 +39,7 @@ export async function output(root, outputRoot) {
     runtime:'nodejs24.x', launcherType:'Nodejs', handler:'serve.cjs', maxDuration:300,
     regions:['icn1'], supportsResponseStreaming:true, shouldAddHelpers:false,
   }));
-  await writeFile(join(outputRoot,'config.json'),JSON.stringify({version:3,routes:config.routes}));
+  await writeFile(join(outputRoot,'config.json'),JSON.stringify({version:3,routes:config.routes,crons:config.crons}));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

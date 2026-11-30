@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Sandbox } from '@vercel/sandbox';
+import { agentFiles } from '../vercel.mjs';
 
 const port = 8765;
 const name = 'studio-workspace';
@@ -9,7 +10,7 @@ const root = '/tmp/yk-studio';
 const files = [
   'adops.py', 'engine.py', 'media_provider.py', 'platform_store.py', 'production.py',
   'provider.py', 'security.py', 'server.py', 'taxonomy.py', 'requirements.txt',
-  'static/index.html', 'static/studio.js', 'static/studio.css', 'cloud/bootstrap.sh',
+  'static/index.html', 'static/studio.js', 'static/studio.css', 'static/control-center.js','cloud/bootstrap.sh', ...agentFiles,
 ];
 let sourcePromise;
 let preparing;
@@ -101,15 +102,22 @@ async function backend(trace) {
   const origin = new URL(session.domain(port));
   if (origin.protocol !== 'https:' || !origin.hostname.endsWith('.vercel.run') ||
       origin.origin !== session.domain(port)) throw new Error('Unexpected Sandbox origin.');
+  const workerEnv = {};
+  if (process.env.STUDIO_AGENT_DATABASE_URL) workerEnv.STUDIO_AGENT_DATABASE_URL = process.env.STUDIO_AGENT_DATABASE_URL;
+  if (workerEnv.STUDIO_AGENT_DATABASE_URL && process.env.STUDIO_AGENT_ALLOW_PAID === '1') {
+    for (const key of ['STUDIO_AGENT_ALLOW_PAID','STUDIO_AGENT_GEMINI_KEY','STUDIO_AGENT_GEMINI_PRICING']) {
+      if (process.env[key]) workerEnv[key] = process.env[key];
+    }
+  }
   const identity = createHash('sha256').update(JSON.stringify([
-    version, session.sessionId, origin.origin, frontend.origin, secret, claim,
+    version, session.sessionId, origin.origin, frontend.origin, secret, claim, workerEnv,
   ])).digest('hex');
   trace.stage = 'server.probe';
   if (await status(session, identity) !== 'ready') {
     const stage = '/tmp/yk-studio-stage-' + randomUUID();
     const release = root + '/' + version;
     trace.stage = 'bundle.upload';
-    await command(session, 'mkdir', ['-p', root, stage + '/static', stage + '/cloud']);
+    await command(session, 'mkdir', ['-p', root, stage + '/static', stage + '/cloud',stage + '/agent_control']);
     await session.writeFiles(entries.map(({path, content}) => ({path: stage + '/' + path, content})));
     trace.stage = 'dependencies.install';
     await command(session, 'flock', [root + '/setup.lock', 'bash', stage + '/cloud/bootstrap.sh', stage, release]);
@@ -119,7 +127,7 @@ async function backend(trace) {
       args: ['-n', '-F', '/data/.studio-server.lock', 'bash', '-c',
         'umask 077; printf "%s" "$1" > /tmp/yk-studio/active.tmp && mv /tmp/yk-studio/active.tmp /tmp/yk-studio/active && exec "$2" "$3"',
         'studio', identity, release + '.venv/bin/python', release + '/server.py'],
-      env: {STUDIO_DATA: '/data', STUDIO_HOST: '0.0.0.0', STUDIO_PORT: String(port),
+      env: {...workerEnv, STUDIO_DATA: '/data', STUDIO_HOST: '0.0.0.0', STUDIO_PORT: String(port),
         STUDIO_ORIGIN: frontend.origin, STUDIO_BACKEND_ORIGIN: origin.origin,
         STUDIO_PROXY_SECRET: secret, STUDIO_ADMIN_CLAIM_SHA256: claim, PYTHONDONTWRITEBYTECODE: '1'},
     });

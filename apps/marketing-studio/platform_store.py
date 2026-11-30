@@ -63,6 +63,11 @@ class Store:
                 CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT);
                 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,at TEXT,actor TEXT,action TEXT,record TEXT);
                 CREATE TABLE IF NOT EXISTS requests(actor TEXT, token TEXT, fingerprint TEXT, response TEXT, PRIMARY KEY(actor,token));
+                CREATE TABLE IF NOT EXISTS legacy_run_outbox(source_run_id TEXT PRIMARY KEY);
+                CREATE TRIGGER IF NOT EXISTS enqueue_new_legacy_run AFTER INSERT ON agent_runs
+                BEGIN
+                    INSERT OR IGNORE INTO legacy_run_outbox(source_run_id) VALUES(NEW.id);
+                END;
             """)
 
     @contextlib.contextmanager

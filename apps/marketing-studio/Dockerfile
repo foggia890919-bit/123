@@ -4,6 +4,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && useradd --system --uid 10001 studio && install -d -o studio /data
 COPY *.py ./
+COPY agent_control ./agent_control
 COPY static ./static
 USER studio
 ENV STUDIO_DATA=/data STUDIO_HOST=0.0.0.0 STUDIO_PORT=8765 PYTHONDONTWRITEBYTECODE=1

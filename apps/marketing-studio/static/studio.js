@@ -24,7 +24,8 @@ const menus = [
   ['google','Google 광고 운영','G','','승인된 소재로 Google 광고 등록 데이터를 준비하세요.'],
   ['metrics','광고 성과 분석','▥','','캠페인별 실측 비용, 수익과 공헌이익을 기록하세요.'],
   ['learning','성공 전략 학습','↗','','성과 근거를 다음 광고 기획에 반영하세요.'],
-  ['agents','AI 에이전트 관리','✣','관리','역할별 실행 결과와 작업 대기열을 확인하세요.'],
+  ['agent-control','AI Agent Control Center','✣','관리','에이전트 설정과 연결 상태를 확인하고 실행을 관리하세요.'],
+  ['agents','기존 에이전트 작업 기록','◷','','기존 제작 작업의 대기열과 실행 기록을 확인하세요.'],
   ['settings','시스템 및 직원 권한 관리','⚙','','운영 한도, 직원 계정과 데이터 백업을 관리하세요.']
 ];
 const copyFields = {topic:'광고 주제',core:'핵심 메시지',hook:'후킹 문구',headline:'헤드라인',subhead:'보조 문구',body:'광고 본문',cta:'행동 유도 문구',imageText:'이미지 삽입 문구',script:'영상 대본',narration:'나레이션',captions:'자막',landing:'랜딩페이지 메시지'};
@@ -62,16 +63,21 @@ const namedOptions = items=>items.map(r=>[r.id,title(r)]);
 const optional = {required:false};
 const notice = message=>{const t=document.querySelector('#toast');t.textContent=message;t.className='on';clearTimeout(noticeTimer);noticeTimer=setTimeout(()=>t.className='',3200)};
 function fileUrl(url){try{const u=new URL(url,location.origin);return u.origin===location.origin&&u.pathname.startsWith('/files/')?esc(u.pathname+u.search):''}catch{return ''}}
-async function api(path,payload){
+async function api(path,payload,requestId){
   const options={credentials:'same-origin',headers:{}};
   if(payload!==undefined){options.method='POST';options.headers={'Content-Type':'application/json','X-CSRF-Token':session.csrfToken||''};options.body=JSON.stringify(payload)}
-  const response=await fetch(path,options);
+  if(requestId)options.headers['Idempotency-Key']=requestId;
+  let response;
+  try{response=await fetch(path,options)}catch(err){
+    if(!requestId)throw err;
+    response=await fetch(path,options);
+  }
   const data=await response.json().catch(()=>({error:'서버 응답을 읽을 수 없습니다.'}));
   if(!response.ok||data.error) throw Error(data.error||'요청을 처리할 수 없습니다.');
   return data;
 }
 function controls(fields){return fields.map(f=>{
-  const attrs=' name="'+esc(f.name)+'" '+(f.required===false?'':'required')+(f.min!==undefined?' min="'+esc(f.min)+'"':'')+(f.max!==undefined?' max="'+esc(f.max)+'"':'')+(f.step?' step="'+esc(f.step)+'"':'');
+  const attrs=' name="'+esc(f.name)+'" aria-label="'+esc(f.label)+'" '+(f.required===false?'':'required')+(f.min!==undefined?' min="'+esc(f.min)+'"':'')+(f.max!==undefined?' max="'+esc(f.max)+'"':'')+(f.step?' step="'+esc(f.step)+'"':'');
   const v=esc(f.value??'');
   if(f.type==='checkbox')return '<label class="check"><input type="checkbox"'+attrs+(f.value?' checked':'')+'>'+esc(f.label)+'</label>';
   let control=f.type==='textarea'?'<textarea'+attrs+'>'+v+'</textarea>':f.type==='select'?'<select'+attrs+'>'+f.items.map(([k,n])=>opt(k,n,f.value)).join('')+'</select>':'<input type="'+esc(f.type)+'"'+attrs+' value="'+v+'"'+(f.accept?' accept="'+esc(f.accept)+'"':'')+'>';
@@ -117,7 +123,8 @@ function auth(){
 }
 function layout(){
   const m=menus.find(r=>r[0]===page);
-  const nav=menus.map(([id,n,icon,g])=>(g?'<div class="group">'+g+'</div>':'')+'<a class="nav '+(page===id?'active':'')+'" href="#'+id+'" '+(page===id?'aria-current="page"':'')+'><span class="icon" aria-hidden="true">'+icon+'</span>'+n+'</a>').join('');
+  const visibleMenus=menus.filter(([id])=>id!==(role()==='admin'?'agents':'agent-control'));
+  const nav=visibleMenus.map(([id,n,icon,g])=>(g?'<div class="group">'+g+'</div>':'')+'<a class="nav '+(page===id?'active':'')+'" href="#'+id+'" '+(page===id?'aria-current="page"':'')+'><span class="icon" aria-hidden="true">'+icon+'</span>'+n+'</a>').join('');
   app.innerHTML='<div class="layout"><button class="veil" aria-label="메뉴 닫기" data-do="menu"></button><aside class="sidebar">'+brand+'<nav aria-label="주 메뉴">'+nav+'</nav><div class="account"><span>'+esc(session.user.name)+' · '+esc(roles[role()]||role())+'</span>'+button('logout','로그아웃','',true)+'</div></aside><div><header class="top">'+button('menu','☰ 메뉴','','mobile').replace('class="secondary"','class="mobile secondary"')+'<span class="crumb">워크스페이스　/　'+m[1]+'</span><select id="product-select" aria-label="작업 상품">'+(rows('products').length?rows('products').map(p=>opt(p.id,title(p),selected)).join(''):'<option>등록된 상품 없음</option>')+'</select></header><main id="main" tabindex="-1"><div class="heading"><div><h1>'+m[1]+'</h1><p class="lede">'+m[4]+'</p></div></div><div id="content"></div></main></div></div>';
 }
 function dashboard(){
@@ -177,6 +184,7 @@ function renderContent(){const container=document.querySelector('#content');if(c
 function content(){
   const edit=canEdit(), review=canReview(), admin=role()==='admin';
   if(page==='dashboard')return dashboard();
+  if(page==='agent-control')return admin?agentCenter():empty('관리자 계정으로 로그인하면 제어 센터를 열 수 있습니다.');
   if(page==='products')return actions(edit&&button('product','상품 등록'))+collection(rows('products'),r=>card(title(r),para(r.description)+dl([['분류',r.category],['주요 고객',r.target],['소구점',r.usp],['가격',r.price]]),button('choose',String(r.id)===selected?'작업 중인 상품':'작업 상품으로 선택',r.id,true),r.category),'등록한 상품이 없습니다. 상품명과 설명을 입력해 시작하세요.');
   if(page==='knowledge')return knowledge();
   if(page==='agents')return section('작업 대기열')+jobList(50)+section('에이전트 역할')+collection(rows('agents'),r=>card(title(r),para(r.description||r.prompt)+dl([['모델',r.model],['버전',r.version]])),'등록된 역할이 없습니다.')+section('최근 실행 기록')+collection([...(state.agent_runs||state.agentRuns||[])].sort((a,b)=>String(b.at||b.createdAt).localeCompare(String(a.at||a.createdAt))).slice(0,50),r=>card(r.role||r.agentId||title(r),dl([['공급자',r.provider],['모델',r.model],['실행 시각',r.at],['시도',r.attempt],['비용',r.cost],['오류',r.error]]),'',r.status),'에이전트 실행 기록이 없습니다.');
@@ -205,6 +213,7 @@ function requireItems(list,text){if(!list.length){info('먼저 준비할 작업'
 const yes=field('rightsConfirmed','자료의 수집 및 사용 권한을 확인했습니다.','checkbox');
 const number=(name,label,value=0,max)=>field(name,label,'number',{min:0,value,max});
 function handle(action,id){
+  if(action.startsWith('agent:'))return agentAction(action.slice(6),id);
   const pid={productId:selected};
   const obj=(key)=>byId(key,id)||{};
   if(action==='menu'){document.querySelector('.layout').classList.toggle('open');return}
@@ -294,6 +303,7 @@ document.addEventListener('input',e=>{if(e.target.id==='knowledge-search'){query
 function navigate(){const hash=location.hash.slice(1)||stored('ykStudioPage');page=menus.some(r=>r[0]===hash)?hash:'dashboard';remember('ykStudioPage',page);if(session.user){render();window.scrollTo(0,0)}}
 window.addEventListener('hashchange',navigate);
 async function start(){
+  resetCenter();
   clearInterval(poll);
   try{
     session=await api('/api/session');

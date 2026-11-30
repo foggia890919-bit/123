@@ -1,4 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { cronPath } from '../vercel.mjs';
 
 const actions = new Set([
   'create-product', 'add-source', 'add-reference', 'review-knowledge', 'edit-message', 'edit-source',
@@ -15,6 +16,7 @@ const privateHeaders = {
 };
 const queued = new Set(['import-url', 'research', 'extract-insights', 'generate-plans', 'generate-message', 'learn']);
 function jobRunway(path) {
+  if (path === '/api/agent-control/run' || path === '/api/agent-control/retry') return 600_000;
   if (!path.startsWith('/api/actions/')) return 0;
   const action = path.slice('/api/actions/'.length);
   if (action === 'asset.render' || action === 'retry-job') return 1_800_000;
@@ -36,7 +38,8 @@ function sessionToken(request, secret) {
   return match && same(signature(match[1], secret), match[2]) ? match[1] : null;
 }
 function route(path) {
-  if (path === '/api/session' || path === '/api/state') return 'GET';
+  if (path === '/api/session' || path === '/api/state' || path === '/api/agent-control') return 'GET';
+  if (/^\/api\/agent-control\/(?:save|run|cancel|retry|history)$/.test(path)) return 'POST';
   if (/^\/(?:files|backups)\/[\w-][\w.-]{0,150}$/.test(path) && !path.includes('..')) return 'GET';
   if (['/api/login', '/api/logout', '/api/claim-admin', '/api/upload-part', '/api/upload-finish'].includes(path)) return 'POST';
   if (path.startsWith('/api/actions/') && actions.has(path.slice('/api/actions/'.length))) return 'POST';
@@ -79,6 +82,18 @@ export async function handle(request, env = process.env, backend = wake, forward
   const path = /^\/api\/gateway(?:\.js)?$/.test(url.pathname) && url.searchParams.getAll('studio_path').length === 1
     ? '/' + url.searchParams.get('studio_path') : url.pathname;
   if (/^\/api\/setup\/?$/.test(path)) return json(403, {error:'관리자 등록 링크가 필요합니다.'});
+  if (path === cronPath) {
+    if (request.method !== 'GET' || env.STUDIO_AGENT_CRON_ENABLED !== '1') return json(404,{error:'경로를 찾을 수 없습니다.'});
+    if (!/^[\w-]{32,256}$/.test(env.CRON_SECRET || '') ||
+        !same(request.headers.get('authorization') || '', 'Bearer ' + env.CRON_SECRET)) return json(401,{error:'인증이 필요합니다.'});
+    if (!env.STUDIO_AGENT_DATABASE_URL) return json(503,{error:'전용 DB 설정이 필요합니다.'});
+    try {
+      await backend({minRemainingMs:120000});
+      return new Response(null,{status:204,headers:privateHeaders});
+    } catch {
+      return json(503,{error:'예약 작업 서버에 연결할 수 없습니다.'});
+    }
+  }
   const method = route(path);
   if (!method || method !== request.method) return json(404, {error:'경로를 찾을 수 없습니다.'});
   const token = sessionToken(request, secret);

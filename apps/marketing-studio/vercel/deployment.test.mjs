@@ -3,14 +3,15 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { build } from './build.mjs';
 import { handle } from '../api/gateway.js';
-import { config } from '../vercel.mjs';
+import { config, agentFiles, cronPath } from '../vercel.mjs';
+import { output } from './output.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const canonical = 'https://studio.example.org';
@@ -35,8 +36,31 @@ test('static output contains only UI assets', async t => {
   t.after(() => rm(out, {recursive:true, force:true}));
   await build(root, out);
   assert.deepEqual((await readdir(out)).sort(), ['index.html','static']);
-  assert.deepEqual((await readdir(join(out,'static'))).sort(), ['studio.css','studio.js']);
+  assert.deepEqual((await readdir(join(out,'static'))).sort(), ['control-center.js','studio.css','studio.js']);
   await assert.rejects(build(root,out));
+});
+test('prebuilt contains private control sources and limits the public files', async t => {
+  const out = await mkdtemp(join(tmpdir(), 'studio-prebuilt-'));
+  t.after(() => rm(out,{recursive:true,force:true}));
+  await output(root,out);
+  const func = join(out,'functions','api','gateway.func');
+  assert.deepEqual((await readdir(join(func,'agent_control'))).sort(),agentFiles.map(p=>p.split('/')[1]).sort());
+  assert.deepEqual((await readdir(join(out,'static'))).sort(),['index.html','static']);
+  assert.deepEqual((await readdir(join(out,'static','static'))).sort(),['control-center.js','studio.css','studio.js']);
+  const manifest = JSON.parse(await readFile(join(out,'config.json'),'utf8'));
+  assert.deepEqual(manifest.crons,config.crons);
+});
+test('cron wakes only the worker using a separate bearer credential', async () => {
+  let wakes = 0;
+  const backend = async () => { wakes++; };
+  const secret = 'z'.repeat(48);
+  const enabled = {...env,STUDIO_AGENT_CRON_ENABLED:'1',CRON_SECRET:secret,STUDIO_AGENT_DATABASE_URL:'test'};
+  const call = (path, token, settings) => handle(request(path,undefined,{authorization:'Bearer '+token}),settings,backend);
+  assert.equal((await call(cronPath,secret,env)).status,404);
+  assert.equal((await call(cronPath,'wrong',enabled)).status,401);
+  assert.equal((await call('/api/agent-control',secret,enabled)).status,401);
+  assert.equal((await call('/api/gateway?studio_path=api%2Fagent-control-wake',secret,enabled)).status,204);
+  assert.equal(wakes,1);
 });
 test('anonymous and malformed requests do not start a sandbox', async () => {
   const unopened = () => { throw Error('unexpected wake'); };
@@ -44,9 +68,9 @@ test('anonymous and malformed requests do not start a sandbox', async () => {
     request('/api/session'), request('/api/setup',{}), request('/api/state',undefined,{cookie:'studio=' + loginToken}),
     request('/files/a.png'), request('/backups/a.zip'), request('/api/login',{}, {origin:'https://bad.example'}),
     request('/api/claim-admin',{token:'wrong'}), request('/api/session',undefined,{},'https://other.example'),
-    request('/api/actions/unknown',{}), request('/api/actions/review.decide'),
+    request('/api/actions/unknown',{}), request('/api/actions/review.decide'),request('/api/agent-control'),request('/api/agent-control/run',{}),
   ].map(req => handle(req,env,unopened)));
-  assert.deepEqual(responses.map(resp => resp.status), [200,403,401,401,401,403,403,404,404,404]);
+  assert.deepEqual(responses.map(resp => resp.status), [200,403,401,401,401,403,403,404,404,404,401,401]);
   assert.equal((await responses[0].json()).needsSetup,false);
 });
 test('Web Fetch handler authenticates, forwards exact allowed actions, streams downloads and clears sessions', async t => {
@@ -74,7 +98,10 @@ test('Web Fetch handler authenticates, forwards exact allowed actions, streams d
   assert.match(login.headers.get('set-cookie'),/Secure; HttpOnly; SameSite=Strict/);
   const headers = {cookie, 'x-csrf-token':csrfToken, 'x-studio-proxy-secret':'forged', 'x-real-ip':'forged'};
   const actions = JSON.parse(execFileSync('python',['-c','import json,server; print(json.dumps(sorted(server.ACTIONS)))'],{cwd:root}));
-  for (const path of [...actions.map(a => '/api/actions/' + a),'/api/upload-part','/api/upload-finish']) {
+  const control = ['run','cancel','retry','save','history'].map(a=>'/api/agent-control/'+a);
+  assert.equal((await handle(request('/api/agent-control',undefined,headers),env,backend)).status,200);
+  assert.equal((await handle(request(control[0],{},{cookie}),env,backend)).status,403);
+  for (const path of [...actions.map(a => '/api/actions/' + a),...control,'/api/upload-part','/api/upload-finish']) {
     const response = await handle(request(path,{value:'가'},headers),env,backend);
     assert.equal(response.status,200,path);
     await response.text();
