@@ -1,5 +1,40 @@
 # 실행 및 배포 준비
 
+## Vercel 직원용 공유 스튜디오
+
+직원용 주소는 `https://yk-marketing-studio.vercel.app`이다. 전용 Vercel 프로젝트의 게이트웨이가 로그인, API, 비공개 파일 요청을 Vercel Sandbox의 스튜디오 서버로 전달한다. 운영 작업 공간은 새 데이터로 시작한다. 로컬 개발 DB, 기존 사용자 비밀번호와 제작 자료는 업로드하지 않는다.
+
+### 첫 관리자와 직원 등록
+
+1. 소유자는 본인 Windows 계정의 `%LOCALAPPDATA%\YKCreativeStudio\owner-access\YK Studio Admin.url`을 연다. 링크의 `#claim=` 뒤에는 일회용 등록 토큰이 있다. 팀 메신저, 화면 녹화, 이슈, 터미널 로그에 링크를 남기지 않는다.
+2. **스튜디오 시작하기** 화면에서 관리자 이름과 10자 이상 비밀번호를 입력한다. 브라우저는 토큰을 주소에서 즉시 제거한다. 입력 전에 새로고침했다면 개인용 링크를 다시 연다. 등록이 성공하면 관리자 계정으로 로그인된다.
+3. 관리자가 **시스템 및 직원 권한 관리 → 직원 추가**에서 직원별 이름·초기 비밀번호와 역할을 지정한다. 직원에게 일반 스튜디오 주소와 본인 계정 정보를 개인적으로 전달한다. 역할은 관리자, 검수자, 편집자, 열람자로 나뉜다.
+4. 직원은 일반 주소에서 로그인한다. 세션은 최대 12시간이다. 계정 접근을 중지할 때 관리자는 직원 상태를 비활성으로 바꾼다.
+
+### 게이트웨이와 원본 인증
+
+운영 환경은 `STUDIO_ORIGIN`에 공개 HTTPS 주소를 지정한다. 게이트웨이와 Sandbox 사이에서는 `STUDIO_PROXY_SECRET`을 서버에서만 전달한다. 최초 등록에는 일회용 토큰의 SHA-256 소문자 16진수 해시인 `STUDIO_ADMIN_CLAIM_SHA256`을 지정한다. 기존 직원이 하나라도 있으면 소유자 등록 링크를 다시 사용할 수 없다.
+
+정상 배포 후 일반 주소에서 로그인 화면이 뜨는지 확인한다. 로그아웃 상태의 `GET /api/session`은 `user: null`, `needsSetup: false`를 반환한다. 최초 관리자 등록, 직원 추가와 별도 브라우저 로그인, 상품과 파일의 공유, 로그아웃 후 비공개 파일 접근 차단을 확인한다. 서버가 다시 시작된 뒤에도 직원 계정 및 최종 저장된 작업이 유지되는지 점검한다.
+
+UI는 전송 크기가 큰 이미지를 여러 요청으로 나누며 파일 최대 크기는 5 MiB다. 미완료 업로드의 유효 시간은 10분이다. 업로드 도중 Sandbox가 재시작되거나 유효 시간이 지나면 파일을 다시 선택해 전송한다.
+
+### Vercel 재배포
+
+운영 프로젝트는 팀 `foggia890919-bits-projects`의 `yk-marketing-studio`다. Windows 운영자의 CLI 연결 정보는 `%LOCALAPPDATA%\YKCreativeStudio\vercel-release\.vercel\project.json`에 있다.
+
+새 릴리스는 앱 코드와 의존성 명세만 담은 깨끗한 스테이징 디렉터리에서 빌드한다. 스테이징의 `.vercel/project.json`이 운영 프로젝트를 가리키는지 확인한다. 운영 DB, 미디어, 소유자 바로가기와 환경 파일은 빌드 입력에서 제외한다. 다음 명령은 스테이징의 앱 루트에서 실행한다.
+
+```powershell
+npm ci --ignore-scripts --no-audit --no-fund
+node vercel/output.mjs
+vercel deploy --prebuilt --prod --scope foggia890919-bits-projects --yes --archive=tgz
+```
+
+빌더는 Build Output API v3 형식의 `.vercel/output`을 생성한다. 배포 후 일반 주소의 로그인 화면과 `/api/session`을 확인하고, Python 서버까지 연결되는 로그인 요청도 별도로 검사한다. 기본 페이지와 익명 세션은 게이트웨이만으로 응답할 수 있다.
+
+## 선택형 로컬 및 Docker 실행
+
 Python 3.12에서 앱 디렉터리를 작업 경로로 사용한다.
 
 ```sh

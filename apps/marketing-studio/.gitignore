@@ -11,3 +11,6 @@ backups/
 stage-*/
 test-results/
 playwright-report/
+node_modules/
+studio-dist/
+.vercel/

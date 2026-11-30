@@ -42,6 +42,26 @@ class StudioBrowserTest(unittest.TestCase):
         cls.http.server_close()
         cls.data.cleanup()
 
+    def test_owner_fragment_is_removed_before_registration(self):
+        context=self.browser.new_context()
+        self.addCleanup(context.close)
+        page=context.new_page()
+        ticket=secrets.token_urlsafe(32)
+        requests=[]
+        page.on("request",lambda request:requests.append(request.url))
+        page.route("**/api/session",lambda route:route.fulfill(json={"user":None,"csrfToken":None,"needsSetup":False}))
+        page.route("**/api/claim-admin",lambda route:route.fulfill(status=403,json={"error":"시험 종료"}))
+        page.goto(self.url+"/#claim="+ticket)
+        expect(page.get_by_role("heading",name="스튜디오 시작하기")).to_be_visible()
+        self.assertEqual(page.evaluate("location.hash"),"")
+        page.get_by_label("사용자 이름").fill("소유자")
+        page.get_by_label("비밀번호").fill(secrets.token_urlsafe(18))
+        with page.expect_request("**/api/claim-admin") as submitted:
+            page.get_by_role("button",name="관리자 계정 만들기").click()
+        self.assertEqual(submitted.value.post_data_json["token"],ticket)
+        self.assertTrue(all(ticket not in url for url in requests))
+        self.assertNotIn(ticket,page.evaluate("JSON.stringify([localStorage,sessionStorage])"))
+
     def test_editorial_workflow(self):
         context = self.browser.new_context(viewport={"width": 1440, "height": 900})
         self.addCleanup(context.close)
@@ -88,7 +108,10 @@ class StudioBrowserTest(unittest.TestCase):
             click_action("upload")
             dialog=page.get_by_role("dialog")
             data=io.BytesIO()
-            Image.new("RGB",(96,48),color).save(data,format="PNG")
+            if label=="상품 사진":
+                Image.new("RGB",(1050,1050),color).save(data,format="PNG",compress_level=0)
+            else:
+                Image.new("RGB",(96,48),color).save(data,format="PNG")
             dialog.locator("input[type=file]").set_input_files({"name":label+".png","mimeType":"image/png","buffer":data.getvalue()})
             dialog.locator("input[type=checkbox]").check()
             dialog.locator("form button").click()

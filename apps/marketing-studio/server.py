@@ -1,5 +1,6 @@
 """Run with python server.py --data /private/studio --port 8765."""
 import argparse
+import base64
 import collections
 import hashlib
 import getpass
@@ -38,6 +39,7 @@ PRODUCTION.add("campaign.configure")
 REVIEW.update({"metric.fetch","campaign.validate","campaign.configure"})
 ACTIONS=ENGINE|PRODUCTION|ADMIN|{"import-url","upload-file","cancel-job","retry-job"}
 ROLES={"viewer","editor","reviewer","admin"}
+UPLOAD_PART_BYTES=1536*1024
 
 
 def allowed(user,action):
@@ -57,6 +59,7 @@ class Studio:
     def __init__(self,directory,worker=True):
         self.store=Store(directory)
         self.lock=threading.RLock()
+        self.pending_uploads={}
         self.wake=threading.Event()
         self.stopping=threading.Event()
         self.thread=None
@@ -84,6 +87,68 @@ class Studio:
         self.wake.set()
         if self.thread:
             self.thread.join(10)
+        with self.lock:
+            for key in list(self.pending_uploads):
+                self.discard_upload(key)
+
+    def discard_upload(self,key):
+        with self.lock:
+            upload=self.pending_uploads.pop(key,None)
+            if upload:
+                upload["timer"].cancel()
+                upload["file"].close()
+
+    def upload_part(self,user,session,path,p):
+        allowed(user,"upload-file")
+        key=p.get("uploadId")
+        require(isinstance(key,str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",key),"업로드 식별자를 확인하세요.")
+        owner=(user["id"],hashlib.sha256(session.encode()).digest())
+        with self.lock:
+            upload=self.pending_uploads.get(key)
+            if upload and upload["owner"]!=owner:
+                raise PermissionError("이 업로드에 접근할 수 없습니다.")
+            if upload and time.monotonic()>=upload["expires"]:
+                self.discard_upload(key)
+                upload=None
+            if path=="/api/upload-finish":
+                require(upload,"업로드를 다시 시작하세요.")
+                if "result" in upload:
+                    return upload["result"]
+                f=upload["file"]
+                require(f.seek(0,os.SEEK_END)==upload["size"],"업로드할 조각이 남았습니다.")
+                f.seek(0)
+                payload=upload["metadata"]|{"data":base64.b64encode(f.read()).decode("ascii")}
+                upload["result"]=self.action(user,"upload-file",payload,"upload:"+key)
+                f.close()
+                return upload["result"]
+            size,index=p.get("size"),p.get("index")
+            require(type(size) is int and 0<size<=5*1024*1024 and type(index) is int and 0<=index*UPLOAD_PART_BYTES<size,"파일 크기 또는 순서를 확인하세요.")
+            metadata={k:p.get(k) for k in ("filename","productId","rightsConfirmed")}
+            require(metadata["rightsConfirmed"] is True and isinstance(metadata["filename"],str) and 0<len(metadata["filename"])<=255,"파일 이름과 사용 권한을 확인하세요.")
+            require(isinstance(p.get("data"),str),"파일 조각이 필요합니다.")
+            data=base64.b64decode(p["data"],validate=True)
+            offset=index*UPLOAD_PART_BYTES
+            require(len(data)==min(UPLOAD_PART_BYTES,size-offset),"파일 조각 크기를 확인하세요.")
+            if not upload:
+                require(index==0,"첫 파일 조각부터 전송하세요.")
+                require(len(self.pending_uploads)<64 and sum(u["owner"]==owner and "result" not in u for u in self.pending_uploads.values())<4,"진행 중인 업로드가 많습니다.")
+                with self.store.db() as db:
+                    require(any(r["id"]==metadata["productId"] for r in self.store.list(db,"products")),"상품을 선택하세요.")
+                timer=threading.Timer(600,self.discard_upload,args=(key,))
+                timer.daemon=True
+                upload=dict(owner=owner,size=size,metadata=metadata,file=tempfile.TemporaryFile(),timer=timer,expires=time.monotonic()+600)
+                self.pending_uploads[key]=upload
+                timer.start()
+            require(upload["size"]==size and upload["metadata"]==metadata and "result" not in upload,"업로드 정보가 변경되었습니다.")
+            f=upload["file"]
+            end=f.seek(0,os.SEEK_END)
+            require(offset<=end,"파일 조각을 순서대로 전송하세요.")
+            if offset==end:
+                f.write(data)
+            else:
+                f.seek(offset)
+                require(f.read(len(data))==data,"이미 전송한 파일 조각이 다릅니다.")
+            return {"ok":True}
 
     def state(self,user):
         with self.store.db() as db:
@@ -376,14 +441,27 @@ class Handler(BaseHTTPRequestHandler):
     def check_origin(self):
         host=self.headers.get("Host","")
         origin=os.environ.get("STUDIO_ORIGIN","").rstrip("/")
-        if origin:
+        backend=os.environ.get("STUDIO_BACKEND_ORIGIN","")
+        secret=os.environ.get("STUDIO_PROXY_SECRET","")
+        proxied=bool(backend or secret or os.environ.get("STUDIO_ADMIN_CLAIM_SHA256"))
+        if proxied:
+            supplied=self.headers.get_all("X-Studio-Proxy-Secret",[])
+            if (not re.fullmatch(r"[A-Za-z0-9_-]{32,256}",secret) or
+                not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?",origin) or
+                (backend and (not backend.startswith("https://") or origin==backend or host.lower()!=urlsplit(backend).netloc.lower())) or
+                len(supplied)!=1 or not hmac.compare_digest(supplied[0].encode(),secret.encode())):
+                raise PermissionError("인증된 프록시 연결이 필요합니다.")
+            if urlsplit(self.path).path=="/api/setup":
+                raise PermissionError("서버에서 최초 관리자를 등록하세요.")
+        elif origin:
             require(host.lower()==urlsplit(origin).netloc.lower(),"허용되지 않은 호스트입니다.")
         else:
             hostname=urlsplit("//"+host).hostname
             require(hostname in ("localhost","127.0.0.1","::1"),"서비스 도메인은 STUDIO_ORIGIN으로 지정하세요.")
             origin="http://"+host
         if self.command=="POST":
-            if self.headers.get("Origin",origin)!=origin or self.headers.get("Sec-Fetch-Site")=="cross-site":
+            if (self.headers.get_all("Origin",[] if proxied else [origin])!=[origin] or
+                self.headers.get("Sec-Fetch-Site")=="cross-site"):
                 raise PermissionError("허용되지 않은 요청 출처입니다.")
         return origin
 
@@ -401,13 +479,15 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200,FileReader(f),mime,headers)
 
     def get(self):
-        self.check_origin()
+        origin=self.check_origin()
         path=urlsplit(self.path).path
         if path=="/api/session":
             user=self.user(False)
             csrf=user.pop("csrf") if user else None
             with self.studio.store.db() as db:
-                needs=not db.execute("SELECT 1 FROM staff LIMIT 1").fetchone()
+                needs=(not os.environ.get("STUDIO_PROXY_SECRET") and
+                       urlsplit(origin).hostname in {"localhost","127.0.0.1","::1"} and
+                       not db.execute("SELECT 1 FROM staff LIMIT 1").fetchone())
             return self.reply(200,dict(user=user,csrfToken=csrf,needsSetup=needs))
         if path=="/api/state":
             user=self.user()
@@ -438,26 +518,43 @@ class Handler(BaseHTTPRequestHandler):
         path=urlsplit(self.path).path
         require(self.headers.get_content_type()=="application/json","JSON 요청이 필요합니다.")
         size=int(self.headers.get("Content-Length","0"))
-        require(1<=size<=(7100000 if path=="/api/actions/upload-file" else 256000),"요청 크기를 확인하세요.")
+        limit={"/api/actions/upload-file":7100000,"/api/upload-part":2100000}.get(path,256000)
+        require(1<=size<=limit,"요청 크기를 확인하세요.")
         p=json.loads(self.rfile.read(size))
         require(isinstance(p,dict),"객체 형식이 필요합니다.")
         store=self.studio.store
         cookie_flags="; HttpOnly; SameSite=Strict; Path=/"+("; Secure" if origin.startswith("https://") else "")
-        if path in ("/api/setup","/api/login"):
+        if path in ("/api/setup","/api/claim-admin","/api/login"):
+            if path=="/api/claim-admin":
+                digest=os.environ.get("STUDIO_ADMIN_CLAIM_SHA256","")
+                ticket=p.get("token")
+                if (not os.environ.get("STUDIO_PROXY_SECRET") or not re.fullmatch(r"[0-9a-f]{64}",digest) or
+                    not isinstance(ticket,str) or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}",ticket) or
+                    not hmac.compare_digest(hashlib.sha256(ticket.encode()).hexdigest(),digest)):
+                    raise PermissionError("관리자 등록 링크를 확인하세요.")
             if path=="/api/setup":
                 require(ipaddress.ip_address(self.client_address[0]).is_loopback and
                         urlsplit(origin).hostname in {"localhost","127.0.0.1","::1"} and
                         not any(k in self.headers for k in ("Forwarded","X-Forwarded-For","X-Real-IP")),"최초 관리자 등록은 로컬 연결에서 실행하세요.")
             address=self.client_address[0]
+            if os.environ.get("STUDIO_PROXY_SECRET"):
+                # All staff share the gateway address. Limit guesses per account.
+                address=hashlib.sha256(str(p.get("name","")).strip().encode()).digest()
             with self.server.auth_lock:
                 attempts=self.server.attempts
                 while attempts and attempts[0][1]<time.monotonic()-300:
                     attempts.popleft()
                 if sum(a==address for a,t in attempts)>=15:
                     return self.reply(429,{"error":"로그인 시도가 많습니다. 잠시 뒤 다시 시도하세요."})
-                attempts.append((address,time.monotonic()))
+                attempt=(address,time.monotonic())
+                attempts.append(attempt)
             with store.db(True) as db:
-                token,csrf,user=store.authenticate(db,p.get("name"),p.get("password"),path=="/api/setup")
+                if path=="/api/claim-admin" and db.execute("SELECT 1 FROM staff LIMIT 1").fetchone():
+                    raise PermissionError("최초 관리자 등록이 완료되었습니다.")
+                token,csrf,user=store.authenticate(db,p.get("name"),p.get("password"),path!="/api/login")
+            with self.server.auth_lock:
+                if attempt in self.server.attempts:
+                    self.server.attempts.remove(attempt)
             return self.reply(200,{"ok":True,"user":user,"needsSetup":False,"csrfToken":csrf},
                               headers={"Set-Cookie":"studio="+token+cookie_flags+"; Max-Age=43200"})
         user=self.user()
@@ -470,6 +567,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200,{"ok":True},headers={"Set-Cookie":"studio="+cookie_flags+"; Max-Age=0"})
         if path.startswith("/api/actions/"):
             return self.reply(200,self.studio.action(user,path.split("/")[-1],p,self.headers.get("Idempotency-Key","")))
+        if path in ("/api/upload-part","/api/upload-finish"):
+            return self.reply(200,self.studio.upload_part(user,self.token(),path,p))
         self.reply(404,{"error":"경로를 찾을 수 없습니다."})
 
     def handle_request(self,func):

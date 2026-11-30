@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { build } from './build.mjs';
+import { handle } from '../api/gateway.js';
+import { config } from '../vercel.mjs';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const canonical = 'https://studio.example.org';
+const env = {STUDIO_ORIGIN:canonical, STUDIO_PROXY_SECRET:'a'.repeat(43)};
+const [loginToken, csrfToken] = JSON.parse(execFileSync('python', ['-c', [
+  'from tempfile import TemporaryDirectory',
+  'from platform_store import Store',
+  'import json',
+  'with TemporaryDirectory() as temp:',
+  ' store = Store(temp)',
+  ' with store.db(True) as db:',
+  '  token,csrf,_ = store.authenticate(db,"fixture","sample-password",True)',
+  '  print(json.dumps([token,csrf]))',
+].join('\n')], {cwd:root}));
+function request(path, payload, headers = {}, origin = canonical) {
+  return new Request(origin + path, payload === undefined ? {headers} : {
+    method:'POST', headers:{origin, 'content-type':'application/json', ...headers}, body:JSON.stringify(payload),
+  });
+}
+test('static output contains only UI assets', async t => {
+  const out = await mkdtemp(join(tmpdir(), 'studio-build-'));
+  t.after(() => rm(out, {recursive:true, force:true}));
+  await build(root, out);
+  assert.deepEqual((await readdir(out)).sort(), ['index.html','static']);
+  assert.deepEqual((await readdir(join(out,'static'))).sort(), ['studio.css','studio.js']);
+  await assert.rejects(build(root,out));
+});
+test('anonymous and malformed requests do not start a sandbox', async () => {
+  const unopened = () => { throw Error('unexpected wake'); };
+  const responses = await Promise.all([
+    request('/api/session'), request('/api/setup',{}), request('/api/state',undefined,{cookie:'studio=' + loginToken}),
+    request('/files/a.png'), request('/backups/a.zip'), request('/api/login',{}, {origin:'https://bad.example'}),
+    request('/api/claim-admin',{token:'wrong'}), request('/api/session',undefined,{},'https://other.example'),
+    request('/api/actions/unknown',{}), request('/api/actions/review.decide'),
+  ].map(req => handle(req,env,unopened)));
+  assert.deepEqual(responses.map(resp => resp.status), [200,403,401,401,401,403,403,404,404,404]);
+  assert.equal((await responses[0].json()).needsSetup,false);
+});
+test('Web Fetch handler authenticates, forwards exact allowed actions, streams downloads and clears sessions', async t => {
+  const received = [];
+  const file = Buffer.alloc(5*1024*1024,77);
+  const server = createServer(async (req,res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    received.push({path:req.url,headers:req.headers,body});
+    if (req.url === '/api/login' || req.url === '/api/claim-admin') res.setHeader('set-cookie','studio=' + loginToken + '; HttpOnly');
+    if (req.url === '/api/logout') res.setHeader('set-cookie','studio=; Max-Age=0');
+    if (req.url.startsWith('/backups/')) {
+      res.setHeader('content-type','application/zip');
+      res.setHeader('content-disposition','attachment; filename="a.zip"');
+      return res.end(file);
+    }
+    res.end('{}');
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const backend = async () => ({origin:'http://127.0.0.1:' + server.address().port, secret:'upstream-secret'});
+  const login = await handle(request('/api/gateway.js?studio_path=api%2Flogin',{name:'owner',password:'sample'}),env,backend);
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  assert.match(login.headers.get('set-cookie'),/Secure; HttpOnly; SameSite=Strict/);
+  const headers = {cookie, 'x-csrf-token':csrfToken, 'x-studio-proxy-secret':'forged', 'x-real-ip':'forged'};
+  const actions = JSON.parse(execFileSync('python',['-c','import json,server; print(json.dumps(sorted(server.ACTIONS)))'],{cwd:root}));
+  for (const path of [...actions.map(a => '/api/actions/' + a),'/api/upload-part','/api/upload-finish']) {
+    const response = await handle(request(path,{value:'가'},headers),env,backend);
+    assert.equal(response.status,200,path);
+    await response.text();
+    const seen = received.at(-1);
+    assert.equal(seen.path,path);
+    assert.equal(seen.headers.cookie,'studio=' + loginToken);
+    assert.equal(seen.headers['x-csrf-token'],csrfToken);
+    assert.equal(seen.headers['x-studio-proxy-secret'],'upstream-secret');
+    assert.equal(seen.headers['x-real-ip'],undefined);
+    assert.equal(Number(seen.headers['content-length']),Buffer.byteLength(seen.body));
+  }
+  const download = await handle(request('/backups/a.zip',undefined,headers),env,backend);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()),file);
+  assert.match(download.headers.get('content-disposition'),/attachment/);
+  const ticket = 'c'.repeat(43);
+  const claim = await handle(request('/api/claim-admin',{token:ticket}),{
+    ...env, STUDIO_ADMIN_CLAIM_SHA256:createHash('sha256').update(ticket).digest('hex'),
+  },backend);
+  assert.equal(claim.status,200);
+  const logout = await handle(request('/api/logout',{},headers),env,backend);
+  assert.match(logout.headers.get('set-cookie'),/Max-Age=0/);
+  assert.equal(config.routes[0].dest,'/api/gateway?studio_path=$1');
+  assert.equal(config.routes[1].dest,'/index.html');
+  assert.deepEqual(config.builds.map(b => b.use),['@vercel/static-build','@vercel/node']);
+});

@@ -1,4 +1,10 @@
 'use strict';
+let claimToken='';
+if(location.hash.startsWith('#claim=')){
+  const candidate=location.hash.slice(7);
+  history.replaceState(null,'',location.pathname+location.search);
+  if(/^[A-Za-z0-9_-]{43,128}$/.test(candidate))claimToken=candidate;
+}
 const app = document.querySelector('#app');
 const modal = document.querySelector('#modal');
 const menus = [
@@ -95,9 +101,19 @@ async function mutate(action,payload={}){
   return data;
 }
 function auth(){
-  const setup=session.needsSetup;
+  const setup=Boolean(claimToken)||session.needsSetup;
   app.innerHTML='<div class="auth">'+brand+'<h1>'+(setup?'스튜디오 시작하기':'로그인')+'</h1><p class="lede">'+(setup?'첫 관리자 계정을 만들어 작업 공간을 여세요.':'직원 계정으로 스튜디오에 접속하세요.')+'</p><form class="surface">'+controls([field('name','사용자 이름'),field('password','비밀번호','password')])+'<div class="notice" role="alert"></div><button>'+(setup?'관리자 계정 만들기':'로그인')+'</button></form></div>';
-  app.querySelector('form').onsubmit=async e=>{e.preventDefault();const f=e.currentTarget,b=f.querySelector('button');b.disabled=true;try{await api(setup?'/api/setup':'/api/login',Object.fromEntries(new FormData(f)));await start()}catch(err){f.querySelector('.notice').textContent=err.message}finally{b.disabled=false}};
+  app.querySelector('form').onsubmit=async e=>{
+    e.preventDefault();
+    const f=e.currentTarget,b=f.querySelector('button'),payload=Object.fromEntries(new FormData(f));
+    b.disabled=true;
+    try{
+      if(claimToken)payload.token=claimToken;
+      await api(claimToken?'/api/claim-admin':setup?'/api/setup':'/api/login',payload);
+      claimToken='';
+      await start();
+    }catch(err){f.querySelector('.notice').textContent=err.message}finally{b.disabled=false}
+  };
 }
 function layout(){
   const m=menus.find(r=>r[0]===page);
@@ -204,7 +220,15 @@ function handle(action,id){
   if(action==='upload')return openForm('파일 업로드',[field('file','자료 이미지 · PNG 또는 JPEG (5 MiB 이하)','file',{accept:'image/png,image/jpeg'}),yes],'업로드',async d=>{
     if(d.file.size>5*1024*1024)throw Error('5 MiB 이하 파일을 선택하세요.');
     const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result.split(',')[1]);reader.onerror=()=>reject(Error('파일을 읽을 수 없습니다.'));reader.readAsDataURL(d.file)});
-    await mutate('upload-file',{...pid,filename:d.file.name,data,rightsConfirmed:d.rightsConfirmed});
+    const metadata={...pid,filename:d.file.name,rightsConfirmed:d.rightsConfirmed};
+    if(data.length<3750000){await mutate('upload-file',{...metadata,data});return}
+    const uploadId=crypto.randomUUID(),partLength=2*1024*1024;
+    for(let offset=0;offset<data.length;offset+=partLength){
+      await api('/api/upload-part',{...metadata,uploadId,size:d.file.size,index:offset/partLength,data:data.slice(offset,offset+partLength)});
+    }
+    await api('/api/upload-finish',{uploadId});
+    await reload();
+    notice('저장했습니다.');
   });
   if(action==='reference')return perform('레퍼런스 등록',[field('title','레퍼런스명'),field('text','관찰한 마케팅 방식','textarea'),{...select('assetId','제작 소재',[['','선택 안 함'],...namedOptions(scoped('assets'))]),required:false},select('mediaType','자료 형식',[['link','링크 또는 관찰 기록'],['image','이미지'],['video','영상']]),field('url','출처 URL','url',optional),{...select('mediaId','첨부 자료',[['','선택 안 함'],...namedOptions(scoped('uploads'))]),required:false},yes],'add-reference',pid);
   if(action==='research')return perform('자료 분석',[select('type','추가 URL 자료 유형',[['market','시장 조사'],['competitor','경쟁사 자료'],['review','고객 리뷰'],['keyword','검색어']]),field('urls','추가로 조사할 공개 URL (한 줄에 하나, 최대 5개)','textarea',optional),field('rights','추가 URL의 수집 및 사용 권한을 확인했습니다.','checkbox',optional)],'research',pid,d=>{
@@ -274,6 +298,7 @@ async function start(){
   try{
     session=await api('/api/session');
     if(!session.user){auth();return}
+    claimToken='';
     selected=stored('ykStudioProduct');const hash=location.hash.slice(1)||stored('ykStudioPage');page=menus.some(r=>r[0]===hash)?hash:'dashboard';
     await reload();
     poll=setInterval(async()=>{if(loading||busy||modal.open||document.hidden||!rows('jobs').some(j=>['queued','running'].includes(j.status)))return;loading=true;try{await reload()}catch(err){notice(err.message)}finally{loading=false}},1800);

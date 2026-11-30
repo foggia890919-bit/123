@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import uuid
 from unittest.mock import patch
 import zipfile
 
@@ -59,6 +60,35 @@ class PlatformTest(unittest.TestCase):
         self.assertEqual(one,self.studio.action(self.user,"create-product",obj,"same"))
         with self.assertRaises(ValueError):
             self.studio.action(self.user,"create-product",{"title":"다른 값"},"same")
+
+    def test_chunk_upload_binding_retries_and_finalization(self):
+        stream=io.BytesIO()
+        Image.frombytes("RGB",(1050,1050),os.urandom(1050*1050*3)).save(stream,"PNG")
+        raw=stream.getvalue()
+        meta=dict(uploadId=str(uuid.uuid4()),productId=self.product,filename="test.png",size=len(raw),rightsConfirmed=True)
+        step=1536*1024
+        parts=[meta|dict(index=i//step,data=base64.b64encode(raw[i:i+step]).decode()) for i in range(0,len(raw),step)]
+        def send(payload,session="first",role="admin",path="/api/upload-part"):
+            return self.studio.upload_part(self.user|{"role":role},session,path,payload)
+        with self.assertRaises(ValueError):
+            send(parts[1])
+        with self.assertRaises(PermissionError):
+            send(parts[0],role="viewer")
+        with self.assertRaises(ValueError):
+            send(parts[0]|{"rightsConfirmed":False})
+        self.assertEqual(send(parts[0]),send(parts[0]))
+        with self.assertRaises(PermissionError):
+            send(parts[1],session="second")
+        with self.assertRaises(ValueError):
+            send(meta,path="/api/upload-finish")
+        with self.assertRaises(ValueError):
+            send(parts[1]|{"productId":"other"})
+        for part in parts[1:]:
+            send(part)
+        result=send(meta,path="/api/upload-finish")
+        self.assertEqual(result,send(meta,path="/api/upload-finish"))
+        with self.store.db() as db:
+            self.assertEqual(len(self.store.list(db,"uploads")),1)
 
     def test_files_rollback_upload_and_backup(self):
         ctx=Context(self.store,self.user)
