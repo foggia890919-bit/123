@@ -1,0 +1,13 @@
+*
+!server.py
+!security.py
+!adops.py
+!platform_store.py
+!production.py
+!engine.py
+!taxonomy.py
+!provider.py
+!media_provider.py
+!static/
+!static/**
+!requirements.txt
