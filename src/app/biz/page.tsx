@@ -80,6 +80,13 @@ const BIZ_MENU_GROUPS = [
         icon: FileSearch,
         color: "bg-orange-50 text-orange-600",
       },
+      {
+        href: "/biz/inhouse-settlement",
+        label: "원내 수금·정산",
+        desc: "원내거래 딜러 수수료 정산 — 실적·회전·입출금·물류비 업로드 + 월별 수금/지급 현황 (관리자 전용)",
+        icon: Building2,
+        color: "bg-emerald-50 text-emerald-700",
+      },
     ],
   },
   {

@@ -1107,3 +1107,21 @@ model ParentLinkRequest {
   @@index([requesterId, status])
   @@index([targetId, status])
 }
+
+// 원내 수금·정산 — 원본 vanilla 앱(원내정산/index.html)의 claude.use("db") 문서 저장소를
+// 경로(path) 기반 단일 테이블로 평탄화한 것. Firestore 스타일의 중첩 서브컬렉션
+// (예: card/2026-10/rows/0)도 전부 하나의 path 문자열로 저장한다.
+// 기존 LedgerEntry 등과는 독립 (연결하지 않음). 관리자 전용 공유 저장소.
+model InhouseSettlementDoc {
+  id          String   @id @default(cuid())
+  path        String   @unique
+  data        Json
+  updatedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // path 접두(prefix) 조회용. @unique 가 만드는 btree 인덱스로도 접두 범위 검색이
+  // 가능하지만, 비(非)C 콜레이션에서 LIKE 'prefix%' 가 인덱스를 타도록 manual SQL
+  // (add_inhouse_settlement_doc.sql)에서 text_pattern_ops 보조 인덱스를 추가한다.
+  @@index([path])
+}
